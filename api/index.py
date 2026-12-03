@@ -1,62 +1,65 @@
-from http.server import BaseHTTPRequestHandler
+from flask import Flask, jsonify
 import cloudscraper
+import requests
 from bs4 import BeautifulSoup
-import json
 
-class handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        # Configuramos el scraper igual que en la prueba exitosa
+app = Flask(__name__)
+
+# ---- CONFIGURACIÓN ----
+URL = "https://tradingeconomics.com/commodity/titanium"
+MATERIAL = "Titanio (Kilogramo)"
+URL_TASA = "https://open.er-api.com/v6/latest/USD"
+TASA_RESPALDO = 7.2  # CNY por 1 USD, solo se usa si falla la API de tasas. Ajústala.
+# -----------------------
+
+
+def a_numero(texto):
+    try:
+        return float(texto.strip().replace(',', ''))
+    except (ValueError, AttributeError):
+        return None
+
+
+def obtener_tasa_cny():
+    """CNY por 1 USD. Si falla la consulta, usa la tasa de respaldo."""
+    try:
+        r = requests.get(URL_TASA, timeout=5)
+        tasa = r.json()["rates"]["CNY"]
+        if tasa and tasa > 0:
+            return float(tasa)
+    except Exception:
+        pass
+    return TASA_RESPALDO
+
+
+def respuesta(payload, status_code=200):
+    r = jsonify(payload)
+    r.status_code = status_code
+    r.headers['Access-Control-Allow-Origin'] = '*'
+    return r
+
+
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def precio_titanio(path):
+    try:
         scraper = cloudscraper.create_scraper(
-            browser={
-                'browser': 'chrome',
-                'platform': 'windows',
-                'desktop': True
-            }
+            browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True}
         )
-        
-        url = "https://tradingeconomics.com/commodities"
-        
-        try:
-            res = scraper.get(url, timeout=20)
-            
-            if res.status_code == 200:
-                soup = BeautifulSoup(res.text, 'html.parser')
-                
-                # Buscamos la fila por el símbolo que nos diste
-                fila = soup.find('tr', {'data-symbol': 'TTSG:COM'})
-                
-                if fila:
-                    # Extraemos el precio del td con id="p"
-                    precio_raw = fila.find('td', id='p')
-                    precio = precio_raw.text.strip() if precio_raw else "N/A"
-                    
-                    # Extraemos el cambio (nch) y el porcentaje (pch) solo por si los necesitas
-                    cambio = fila.find('td', id='nch').text.strip() if fila.find('td', id='nch') else "0"
-                    
-                    payload = {
-                        "material": "Titanio",
-                        "precio": precio,
-                        "unidad": "CNY/KG",
-                        "cambio": cambio,
-                        "status": "success",
-                        "fuente": "Trading Economics"
-                    }
-                    status_code = 200
-                else:
-                    payload = {"error": "No se encontró la fila del Titanio en el HTML"}
-                    status_code = 404
-            else:
-                payload = {"error": f"Error de conexión: {res.status_code}"}
-                status_code = res.status_code
-                
-        except Exception as e:
-            payload = {"error": str(e)}
-            status_code = 500
+        res = scraper.get(URL, timeout=10)
 
-        # Respuesta para Vercel
-        self.send_response(status_code)
-        self.send_header('Content-type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*') # Para que puedas consultarlo desde cualquier lado
-        self.end_headers()
-        self.wfile.write(json.dumps(payload).encode('utf-8'))
-        return
+        if res.status_code != 200:
+            return respuesta({"material": MATERIAL, "valor": None}, 502)
+
+        soup = BeautifulSoup(res.text, 'html.parser')
+        span = soup.find('span', id='market_last')
+        precio_cny = a_numero(span.get_text()) if span else None
+
+        if precio_cny is None:
+            return respuesta({"material": MATERIAL, "valor": None}, 502)
+
+        valor_usd = round(precio_cny / obtener_tasa_cny(), 2)
+        return respuesta({"material": MATERIAL, "valor": valor_usd})
+
+    except Exception:
+        return respuesta({"material": MATERIAL, "valor": None}, 502)
